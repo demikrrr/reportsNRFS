@@ -28,6 +28,10 @@ WT_COLS = ['этап в гермес', 'номер адресной заявки
 EXP_COLS = ['этап в гермес', 'адрес', 'номер адресной заявки nrfs', 'номер заявки хс nrfs',
             'номер заявки подрядчик nrfs', 'итого затраты', 'затраты на оборудование', 'ип']
 
+# Если «новых» заявок по филиалу больше этой доли от всей выгрузки — пишем замечание:
+# скорее всего, сравнили не с той выгрузкой.
+NEW_SHARE_WARN = 0.3
+
 
 class Stop(Exception):
     """Понятная ошибка для пользователя: обработка остановлена, ничего не изменено."""
@@ -68,8 +72,18 @@ def read_export(f):
         date = datetime.datetime.strptime(when[:10], '%d.%m.%Y')
     except ValueError:
         raise Stop(f'В файле «{name}» не найдена дата выгрузки (ячейка B1).')
-    return dict(file=f, rf=rf, hdr=hdr, nc=nc, rows=rows, date=date,
+    return dict(file=f, rf=rf, hdr=hdr, nc=nc, rows=rows, date=date, start=start_date(ws),
                 top=[[ws.cell(r, c).value for c in range(1, 4)] for r in range(1, 5)])
+
+
+def start_date(ws):
+    """«Начальная дата» периода выгрузки (ячейка B3) или None, если её нет."""
+    try:
+        if norm(ws.cell(3, 1).value) != 'начальная дата':
+            return None
+        return datetime.datetime.strptime(str(ws.cell(3, 2).value or '')[:10], '%d.%m.%Y')
+    except ValueError:
+        return None
 
 
 def read_exports(folder):
@@ -84,6 +98,82 @@ def read_exports(folder):
                        f'{os.path.basename(data[e["rf"]]["file"])}\n{os.path.basename(f)}\n\nОставьте одну.')
         data[e['rf']] = e
     return data
+
+
+def peek_rf(f):
+    """Быстро узнать филиал (B5) и «Начальную дату» (B3) выгрузки, не читая весь файл."""
+    wb = openpyxl.load_workbook(f, read_only=True)
+    try:
+        ws = wb.active
+        rf = str(ws.cell(5, 2).value or '').strip()
+        if not rf:
+            rf = str(ws.cell(8, 4).value or '').strip()
+        return rf, start_date(ws)
+    finally:
+        wb.close()
+
+
+def read_prev_exports(dirs_newest_first, cur):
+    """Для каждого филиала из cur — его самая свежая ПОЛНОЦЕННАЯ выгрузка из архива.
+    dirs_newest_first — папки от новой к старой (только раньше текущей даты).
+    • Если в какой-то папке нет филиала — ищем его в более ранних папках.
+    • Выгрузки за более короткий период (их «Начальная дата» позже, чем у текущей) пропускаем:
+      сравнение с ними даёт тысячи ложных «новых» заявок.
+    Возвращает (prev, skipped): prev = {филиал: выгрузка},
+    skipped = [(филиал, файл, дата выгрузки, начальная дата)] — пропущенные короткие выгрузки."""
+    need = set(cur)
+    out = {}
+    skipped = []
+    for d in dirs_newest_first:
+        if not need:
+            break
+        for f in list_xlsx(d):
+            if not need:
+                break
+            try:
+                rf, st = peek_rf(f)
+            except Exception:
+                continue
+            if rf not in need:
+                continue
+            cst = cur[rf].get('start')
+            if st and cst and st > cst:
+                skipped.append((rf, f, os.path.basename(d), st))
+                continue
+            try:
+                out[rf] = read_export(f)
+            except Stop:
+                continue
+            need.discard(rf)
+    return out, skipped
+
+
+def check_start_dates(cur):
+    """Все свежие выгрузки должны быть за один и тот же период. Если «Начальная дата» у файлов
+    разная — останавливаемся (иначе рабочая таблица и ФТР будут неполными)."""
+    starts = {os.path.basename(e['file']): e['start'] for e in cur.values() if e.get('start')}
+    if len(set(starts.values())) > 1:
+        earliest = min(starts.values())
+        bad = [f'{n} — с {d:%d.%m.%Y}' for n, d in sorted(starts.items()) if d != earliest]
+        raise Stop('У выгрузок разная «Начальная дата» (строка 3 в файле):\n\n' + '\n'.join(bad) +
+                   f'\n\nУ остальных — с {earliest:%d.%m.%Y}.\n'
+                   'Скачайте эти филиалы из Гермеса заново с той же начальной датой, что и остальные.')
+
+
+def check_not_narrower(cur, prev):
+    """Свежая выгрузка не должна быть за более короткий период, чем прошлая по этому же филиалу
+    (например, «Начальная дата» 01.05.2026 вместо 01.05.2025) — иначе часть заявок пропадёт
+    из таблицы и ФТР. В этом случае останавливаемся."""
+    bad = []
+    for rf, e in cur.items():
+        p = prev.get(rf)
+        if p and e.get('start') and p.get('start') and e['start'] > p['start']:
+            bad.append(f'{rf}: с {e["start"]:%d.%m.%Y} (в прошлый раз было с {p["start"]:%d.%m.%Y})')
+    if bad:
+        raise Stop('Свежие выгрузки скачаны за более короткий период, чем прошлые '
+                   '(«Начальная дата», строка 3 в файле):\n\n' + '\n'.join(bad) +
+                   '\n\nСкачайте их из Гермеса заново с прежней начальной датой — '
+                   'иначе часть заявок пропадёт из отчёта, а «новых» насчитается неправильно.')
 
 
 def export_date(data):
@@ -123,13 +213,21 @@ def short_addr(a):
 
 
 # ---------------------------------------------------------------- обработка
-def run(cur, prev, table_path, out_dir, table_out, progress=lambda s: None):
-    """cur/prev — результат read_exports (prev может быть None).
+def run(cur, prev, table_path, out_dir, table_out, progress=lambda s: None, skipped=()):
+    """cur — результат read_exports; prev — {филиал: прошлая выгрузка этого филиала}
+    (read_prev_exports) или None; skipped — пропущенные короткие прошлые выгрузки.
     Рабочая таблица читается из table_path, обновлённая пишется в table_out.
     Отчёты — в out_dir. Возвращает статистику для итогов."""
     date = export_date(cur)
     D = date.strftime('%d.%m')
     warn = []
+    sk = defaultdict(list)
+    for rf, f, folder, st in skipped:
+        sk[(folder, st)].append(re.sub(r'^РФ\s*', '', rf))
+    for (folder, st), names in sorted(sk.items()):
+        warn.append(f'Выгрузки из архива «{folder}» не использованы для сравнения: они скачаны с '
+                    f'{st:%d.%m.%Y}, то есть за более короткий период ({", ".join(names)}). '
+                    'Сравнение сделано с более ранними полными выгрузками.')
 
     progress('Открываю рабочую таблицу…')
     try:
@@ -288,26 +386,38 @@ def run(cur, prev, table_path, out_dir, table_out, progress=lambda s: None):
         stat2[tab] = dict(ftr=len(ftr), addrs=len(cnt), hit=sum(1 for d in ftr if lookup(tab, d[iADDR])),
                           top_n=top_n, tops=tops)
 
-    # ---- 3. новые заявки (которых не было в прошлой выгрузке)
+    # ---- 3. новые заявки: каждый филиал сравнивается со СВОЕЙ последней выгрузкой из архива
     stat3 = {}
     prev_date = None
     new_file = None
-    if prev is None:
-        warn.append('Нет выгрузок прошлой недели — файл «Новые заявки» не сформирован.')
+    prev = prev or {}
+    have_prev = {rf: prev[rf] for rf in tabs if rf in prev}
+    if not have_prev:
+        warn.append('Нет прошлых выгрузок ни по одному филиалу — файл «Новые заявки» не сформирован.')
     else:
         progress('Новые заявки…')
-        prev_date = export_date(prev)
-        prev_nums = {str(r[0]).strip() for e in prev.values() for r in e['rows']}
+        prev_date = min(e['date'] for e in have_prev.values())
         nb = openpyxl.Workbook()
         ws0 = nb.active
         ws0.title = 'Сводка'
-        ws0.append(['Филиал', f'Новых заявок (нет в выгрузке {prev_date:%d.%m})', 'Из них ФТР',
+        ws0.append(['Филиал', 'Сравнение с выгрузкой от', 'Новых заявок', 'Из них ФТР',
                     'Адрес уже есть в проблема_NRFS'])
-        for c in range(1, 5):
+        for c in range(1, 6):
             ws0.cell(1, c).font = Font(bold=True)
         for rf, tab in tabs.items():
             E = cur[rf]
+            P = have_prev.get(rf)
+            if P is None:
+                warn.append(f'«{tab}»: в архиве нет прошлой выгрузки по этому филиалу — '
+                            'новые заявки по нему не считались.')
+                ws0.append([tab, 'нет прошлой выгрузки', None, None, None])
+                continue
+            prev_nums = {str(r[0]).strip() for r in P['rows']}
             nw = sorted([d for d in E['rows'] if str(d[0]).strip() not in prev_nums], key=lambda d: str(d[0]))
+            if len(nw) > 100 and len(nw) > NEW_SHARE_WARN * len(E['rows']):
+                warn.append(f'«{tab}»: подозрительно много новых заявок — {len(nw)} из {len(E["rows"])} '
+                            f'(сравнение с выгрузкой от {P["date"]:%d.%m.%Y}, файл '
+                            f'{os.path.basename(P["file"])}). Проверьте, что та выгрузка полная.')
 
             def fn(d, tab=tab):
                 m = lookup(tab, d[iADDR])
@@ -319,14 +429,14 @@ def run(cur, prev, table_path, out_dir, table_out, progress=lambda s: None):
                                     'Сама заявка уже в проблема_NRFS'], fn, False)
             ftrn = sum(1 for d in nw if norm(d[iST]) == FTR)
             hit = sum(1 for d in nw if lookup(tab, d[iADDR]))
-            stat3[tab] = dict(new=len(nw), ftr=ftrn, hit=hit)
-            ws0.append([tab, len(nw), ftrn, hit])
-        n = len(tabs)
-        ws0.append(['Итого', f'=SUM(B2:B{n + 1})', f'=SUM(C2:C{n + 1})', f'=SUM(D2:D{n + 1})'])
-        for c in range(1, 5):
-            ws0.cell(n + 2, c).font = Font(bold=True)
+            stat3[tab] = dict(new=len(nw), ftr=ftrn, hit=hit, since=P['date'])
+            ws0.append([tab, P['date'].strftime('%d.%m.%Y'), len(nw), ftrn, hit])
+        n = ws0.max_row
+        ws0.append(['Итого', '', f'=SUM(C2:C{n})', f'=SUM(D2:D{n})', f'=SUM(E2:E{n})'])
+        for c in range(1, 6):
+            ws0.cell(n + 1, c).font = Font(bold=True)
         ws0.column_dimensions['A'].width = 26
-        for c in 'BCD':
+        for c in 'BCDE':
             ws0.column_dimensions[c].width = 22
         p1 = (prev_date + datetime.timedelta(days=1)).strftime('%d.%m')
         new_file = os.path.join(out_dir, f'Новые_заявки_NRFS_{p1}-{D}.xlsx')
@@ -362,11 +472,13 @@ def summary(R):
         st = R['stat3']
         tn = sum(v['new'] for v in st.values())
         S.append(('h2', f'2. Новые заявки — {tn} шт. ({os.path.basename(R["new_file"])})'))
-        S.append(('p', f'Новые — заявки, которых не было в выгрузках от {R["prev_date"]:%d.%m.%Y}.'))
+        S.append(('p', 'Новые — заявки, которых не было в прошлой выгрузке этого же филиала '
+                       '(дата прошлой выгрузки — в таблице).'))
         rows = sorted(st.items(), key=lambda kv: -kv[1]['new'])
-        S.append(('t', [['Филиал', 'Новых', 'Из них ФТР', 'Адрес уже есть в рабочей таблице']] +
-                  [[t, v['new'], v['ftr'], v['hit']] for t, v in rows] +
-                  [['Итого', tn, sum(v['ftr'] for v in st.values()), sum(v['hit'] for v in st.values())]]))
+        S.append(('t', [['Филиал', 'Сравнение с выгрузкой от', 'Новых', 'Из них ФТР',
+                         'Адрес уже есть в рабочей таблице']] +
+                  [[t, f'{v["since"]:%d.%m.%Y}', v['new'], v['ftr'], v['hit']] for t, v in rows] +
+                  [['Итого', '', tn, sum(v['ftr'] for v in st.values()), sum(v['hit'] for v in st.values())]]))
     else:
         S.append(('h2', '2. Новые заявки — не сформированы (нет выгрузок прошлой недели)'))
     st = R['stat2']
