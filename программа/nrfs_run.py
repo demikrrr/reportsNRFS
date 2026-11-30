@@ -3,7 +3,8 @@
 
 Порядок работы:
   1. Берёт выгрузки из «1_новые_выгрузки».
-  2. Находит в «2_архив_выгрузок» выгрузки прошлой недели (по дате внутри файлов).
+  2. Для каждого филиала находит в «2_архив_выгрузок» его последнюю выгрузку до текущей даты
+     (даже если на прошлой неделе выгружали не все филиалы).
   3. Делает копию рабочей таблицы в «3_рабочая_таблица/архив» и обновляет таблицу.
   4. Кладёт отчёты в «4_результаты/<дата>».
   5. Переносит обработанные выгрузки в «2_архив_выгрузок/<дата>».
@@ -235,6 +236,7 @@ def main(ui):
         cur = R.read_exports(cur_dir)
         dates = {os.path.basename(e['file']): e['date'] for e in cur.values()}
         cdate = R.export_date(cur)
+        R.check_start_dates(cur)        # у всех свежих файлов одна «Начальная дата»
         old = [f'{n} — {d:%d.%m.%Y}' for n, d in dates.items() if (cdate - d).days > 3]
         if old:
             raise R.Stop('Среди новых выгрузок есть файлы от другой даты:\n\n' + '\n'.join(old) +
@@ -258,11 +260,16 @@ def main(ui):
             cur = merged
         else:
             cur_new_files = [e['file'] for e in cur.values()]
+
+        # прошлые выгрузки: для КАЖДОГО филиала — его последняя полноценная выгрузка раньше
+        # текущей даты. Выгрузки за более короткий период (позже «Начальная дата») пропускаются.
         prev_list = [w for w in weeks if w[0].date() < cdate.date()]
         prev = None
+        skipped = []
         if prev_list:
-            progress(f'Читаю выгрузки прошлой недели ({prev_list[-1][0]:%d.%m})…')
-            prev = R.read_exports(prev_list[-1][1])
+            progress('Ищу прошлые выгрузки по каждому филиалу…')
+            prev, skipped = R.read_prev_exports([d for _, d in reversed(prev_list)], cur)
+            R.check_not_narrower(cur, prev)     # свежие не должны быть короче прошлых
 
         # копия таблицы до изменений
         stamp = datetime.datetime.now().strftime('%Y-%m-%d_%H%M%S')
@@ -275,7 +282,7 @@ def main(ui):
         tmp = os.path.join(TDIR, '.обновление.tmp.xlsx')
         shutil.rmtree(out_tmp, ignore_errors=True)
         try:
-            res = R.run(cur, prev, table, out_tmp, tmp, progress)
+            res = R.run(cur, prev, table, out_tmp, tmp, progress, skipped)
             # подмена таблицы и папки результатов — только после успеха
             os.replace(tmp, table)
             if os.path.isdir(out_dir):
@@ -287,7 +294,7 @@ def main(ui):
             shutil.rmtree(out_tmp, ignore_errors=True)
         res['files'] = [os.path.join(out_dir, os.path.basename(f)) for f in res['files']]
         res.update(out_dir=out_dir, backup=backup, mode=mode, cur_dir=cur_dir,
-                   prev_dir=prev_list[-1][1] if prev_list else None)
+                   prev_files={rf: e['file'] for rf, e in (prev or {}).items()})
 
         # обработанные выгрузки -> архив
         if mode == 'new':
@@ -331,7 +338,7 @@ def report_text(res):
         lines.append(f'  Не найдено в выгрузке заявок: {miss} (номера — в итогах).')
     if s3:
         lines.append(f'• Новых заявок: {sum(v["new"] for v in s3.values())} '
-                     f'(по сравнению с {res["prev_date"]:%d.%m}).')
+                     '(каждый филиал — по сравнению с его прошлой выгрузкой).')
     lines.append(f'• ФТР: {sum(v["ftr"] for v in s2.values())} заявок, {len(s2)} файлов.')
     if res['warn']:
         lines += ['', f'⚠ Замечаний: {len(res["warn"])} — смотрите в начале файла итогов.']
@@ -365,6 +372,8 @@ if __name__ == '__main__':
         else:
             log(f'готово: {res["date"]:%d.%m.%Y}, режим {res["mode"]}, результаты {res["out_dir"]}, '
                 f'замечаний {len(res["warn"])}')
+            for rf, f in sorted(res.get('prev_files', {}).items()):
+                log(f'  прошлая выгрузка {rf}: {f}')
             for w in res['warn']:
                 log('  ' + w)
             if ui.ask(report_text(res)):
